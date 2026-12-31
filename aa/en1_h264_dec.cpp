@@ -17,6 +17,8 @@ en1_h264_dec_t *en1_h264_create(void) {
         fprintf(stderr, "[AA-H264] WelsCreateDecoder failed\n");
         return nullptr;
     }
+    /* No DECODER_OPTION_NUM_OF_THREADS: its threads still read a packet after the decode call has returned,
+     * when it is freed here. Set after Initialize it even drops the decoder that was just set up. */
     SDecodingParam param;
     memset(&param, 0, sizeof(param));
     param.uiTargetDqLayer = 255;
@@ -27,9 +29,12 @@ en1_h264_dec_t *en1_h264_create(void) {
         WelsDestroyDecoder(dec);
         return nullptr;
     }
-    int n_threads = 2; /* Dual-core Tegra 2 Cortex-A9 */
-    dec->SetOption(DECODER_OPTION_NUM_OF_THREADS, &n_threads);
     auto *h = (en1_h264_dec_t *)calloc(1, sizeof(en1_h264_dec_t));
+    if (!h) {
+        dec->Uninitialize();
+        WelsDestroyDecoder(dec);
+        return nullptr;
+    }
     h->dec = dec;
     return h;
 }

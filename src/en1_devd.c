@@ -1,7 +1,9 @@
 /* Lightweight EntryNav1 dev daemon for real-time native app development.
  * Supports either:
  *   en1_devd --dev /dev/vport0p5   (virtio-serial chardev bridged by QEMU to host 127.0.0.1:9001)
- *   en1_devd [port]                (TCP socket, e.g. on real EntryNav1 or QEMU virtio-net)
+ *   en1_devd [port] [--any]        (TCP socket, e.g. on real EntryNav1 or QEMU virtio-net)
+ * There is no password and RUN has all rights, so the TCP socket only listens on 127.0.0.1. --any opens
+ * it to the whole network: for a bench only, never in a car.
  * Protocol (line-oriented):
  *   PING\n                      -> PONG\n
  *   PUT <path> <len>\n<bytes>   -> OK <len>\n   (writes file atomically, chmod 0755)
@@ -110,6 +112,12 @@ static int handle_one_cmd(int fd, int is_sock) {
         int pfd[2];
         if (pipe(pfd) == 0) {
             pid_t pid = fork();
+            if (pid < 0) {
+                close(pfd[0]);
+                close(pfd[1]);
+                write_all(fd, is_sock, "ERR fork\n", 9);
+                return 0;
+            }
             if (pid == 0) {
                 close(pfd[0]);
                 dup2(pfd[1], 1);
@@ -159,7 +167,12 @@ int main(int argc, char **argv) {
             usleep(100000);
         }
     }
-    int port = (argc > 1) ? atoi(argv[1]) : 9001;
+    int port = 9001, any = 0;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--any")) any = 1;
+        else port = atoi(argv[i]);
+    }
+    if (port < 1 || port > 65535) { fprintf(stderr, "[en1_devd] bad port\n"); return 2; }
     int s = socket(AF_INET, SOCK_STREAM, 0);
     if (s < 0) { perror("socket"); return 1; }
     int yes = 1;
@@ -167,11 +180,11 @@ int main(int argc, char **argv) {
     struct sockaddr_in a;
     memset(&a, 0, sizeof(a));
     a.sin_family = AF_INET;
-    a.sin_addr.s_addr = htonl(INADDR_ANY);
+    a.sin_addr.s_addr = htonl(any ? INADDR_ANY : INADDR_LOOPBACK);
     a.sin_port = htons((uint16_t)port);
     if (bind(s, (struct sockaddr *)&a, sizeof(a)) < 0) { perror("bind"); return 1; }
     if (listen(s, 8) < 0) { perror("listen"); return 1; }
-    fprintf(stderr, "[en1_devd] listening on 0.0.0.0:%d\n", port);
+    fprintf(stderr, "[en1_devd] listening on %s:%d\n", any ? "0.0.0.0" : "127.0.0.1", port);
     for (;;) {
         int c = accept(s, NULL, NULL);
         if (c < 0) continue;

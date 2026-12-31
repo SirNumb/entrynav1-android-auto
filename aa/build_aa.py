@@ -1,22 +1,25 @@
 """Cross-compile native HU_ENTRYNAV Android Auto client (en1_aa) using Zig:
   mbedTLS 3.6.3 + nanopb + micro_aap (pure C, zero Qt/Boost/OpenSSL!)
-  Exact verified Tegra 2 ABI: arm-linux-gnueabihf.2.15 -mcpu=cortex_a9 -mfpu=vfpv3-d16
+  Exact verified Tegra 2 ABI: arm-linux-gnueabihf.2.15 -mcpu=cortex_a9-neon-d32
+Zig is taken from the ZIG environment variable, tools/zig/ in this repository, or the PATH.
 """
 import concurrent.futures
 import glob
 import os
+import shutil
 import subprocess
 import sys
 
-AA_DIR = r'd:\Projects\AI_Idrive\entrynav1\aa'
-ZIG = r'd:\Projects\AI_Idrive\entrynav1\tools\zig\zig.exe'
+AA_DIR = os.path.dirname(os.path.abspath(__file__))
+_ZIG_LOCAL = os.path.join(os.path.dirname(AA_DIR), 'tools', 'zig', 'zig.exe' if os.name == 'nt' else 'zig')
+ZIG = os.environ.get('ZIG') or (_ZIG_LOCAL if os.path.isfile(_ZIG_LOCAL) else shutil.which('zig') or _ZIG_LOCAL)
 MICRO = os.path.join(AA_DIR, 'ref_limcet', 'custom_ui', 'micro_aap')
 MBED = os.path.join(AA_DIR, 'mbedtls')
 NANOPB = os.path.join(AA_DIR, 'nanopb')
 OBJ_DIR = os.path.join(AA_DIR, 'obj')
 OUT = os.path.join(AA_DIR, 'en1_aa')
 
-TARGET = ['-target', 'arm-linux-gnueabihf.2.15', '-mcpu=cortex_a9', '-mfpu=vfpv3-d16']
+TARGET = ['-target', 'arm-linux-gnueabihf.2.15', '-mcpu=cortex_a9-neon-d32']  # Zig does not follow -mfpu, NEON has to go here
 COMMON_CFLAGS = [
     '-std=gnu11', '-Os', '-ffunction-sections', '-fdata-sections', '-flto=thin',
     '-Wno-unused-parameter', '-Wno-sign-compare',
@@ -39,7 +42,8 @@ OH264_INC = [
 
 def compile_one(args):
     src, obj = args
-    if os.path.isfile(obj) and os.path.getmtime(obj) >= os.path.getmtime(src):
+    newest = max([os.path.getmtime(src), os.path.getmtime(__file__)] + [os.path.getmtime(h) for h in glob.glob(os.path.join(AA_DIR, '*.h'))])
+    if os.path.isfile(obj) and os.path.getmtime(obj) >= newest:
         return (src, 0, '')
     os.makedirs(os.path.dirname(obj), exist_ok=True)
     if src.endswith('.cpp'):
@@ -49,7 +53,27 @@ def compile_one(args):
     r = subprocess.run(cmd, capture_output=True, text=True)
     return (src, r.returncode, r.stderr)
 
+def check_target():
+    """Tegra 2 has no NEON. QEMU has, so a wrong flag shows only on the real unit."""
+    src, out = os.path.join(OBJ_DIR, 'check.c'), os.path.join(OBJ_DIR, 'check.s')
+    os.makedirs(OBJ_DIR, exist_ok=True)
+    with open(src, 'w') as f:
+        f.write('void add(int *a, const int *b, int n) { for (int i = 0; i < n; i++) a[i] += b[i]; }\n')
+    r = subprocess.run([ZIG, 'cc'] + TARGET + ['-O2', '-S', src, '-o', out], capture_output=True, text=True)
+    if r.returncode != 0:
+        sys.exit('Zig does not work:\n' + r.stderr)
+    with open(out) as f:
+        fpu = [line.split()[1] for line in f if line.split()[:1] == ['.fpu']]
+    if not fpu or not all(x.startswith('vfpv3-d16') for x in fpu):
+        sys.exit(f'Zig builds for {fpu} instead of vfpv3-d16. The result would crash on Tegra 2.')
+
 def main():
+    if not os.path.isfile(ZIG):
+        sys.exit(f'Zig not found ({ZIG}). Set ZIG or put it into tools/zig/.')
+    for need in (os.path.join(MBED, 'library'), NANOPB, os.path.join(MICRO, 'src'), OH264):
+        if not os.path.isdir(need):
+            sys.exit(f'Missing third-party sources: {need} (see README, "Building From Source")')
+    check_target()
     base_jobs = []
     # 1. mbedTLS 3.6.3 library sources
     for src in sorted(glob.glob(os.path.join(MBED, 'library', '*.c'))):
@@ -74,9 +98,13 @@ def main():
         os.path.join(MICRO, 'src', 'aap_session.c'),
         os.path.join(AA_DIR, 'aap_cryptor_mbedtls.c'),
         os.path.join(AA_DIR, 'aap_audio_en1.c'),
+        os.path.join(AA_DIR, 'aap_mic_en1.c'),
         os.path.join(AA_DIR, 'aap_stubs.c'),
         os.path.join(AA_DIR, 'aap_video_gl.c'),
         os.path.join(AA_DIR, 'en1_usb_aoa.c'),
+        os.path.join(AA_DIR, 'en1_aa_ctl.c'),
+        os.path.join(AA_DIR, 'en1_aa_input.c'),
+        os.path.join(AA_DIR, 'en1_aa_state.c'),
         os.path.join(AA_DIR, 'en1_aa_main.c'),
         os.path.join(AA_DIR, 'cxx_shims.c'),
     ):

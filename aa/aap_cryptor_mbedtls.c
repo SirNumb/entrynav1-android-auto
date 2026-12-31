@@ -228,8 +228,8 @@ size_t aap_cryptor_encrypt(aap_cryptor_t *c, const uint8_t *plain, size_t plain_
     while (done < plain_len) {
         int w = mbedtls_ssl_write(&c->ssl, plain + done, plain_len - done);
         if (w < 0) {
-            if (w == MBEDTLS_ERR_SSL_WANT_WRITE) continue;
-            fprintf(stderr, "[AA] mbedtls_ssl_write err -0x%04x\n", (unsigned)(-w));
+            /* The buffer only empties after this function, so trying again would never end. */
+            fprintf(stderr, "[AA] mbedtls_ssl_write err -0x%04x (%zu bytes)\n", (unsigned)(-w), plain_len);
             return 0;
         }
         done += (size_t)w;
@@ -246,7 +246,11 @@ size_t aap_cryptor_encrypt(aap_cryptor_t *c, const uint8_t *plain, size_t plain_
 size_t aap_cryptor_decrypt(aap_cryptor_t *c, const uint8_t *cipher, size_t cipher_len,
                            uint8_t *plain_buf, size_t max_plain_len) {
     if (!c || !cipher || cipher_len == 0 || !plain_buf) return 0;
-    mbio_write(&c->in_bio, cipher, cipher_len);
+    if (mbio_write(&c->in_bio, cipher, cipher_len) != cipher_len) {
+        /* A record with a hole can never be read again, so the session is lost. Say so once. */
+        fprintf(stderr, "[AA] input buffer full, encrypted data lost\n");
+        return 0;
+    }
     size_t total = 0;
     while (total < max_plain_len) {
         int r = mbedtls_ssl_read(&c->ssl, plain_buf + total, max_plain_len - total);
