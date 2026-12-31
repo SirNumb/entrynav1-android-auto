@@ -178,4 +178,6 @@ EN1_ALSA_DEV=TDM1_O_ENT ./en1_aa_hw --usb
 
 ## License & Disclaimer
 
+Released into the public domain under [**The Unlicense**](LICENSE) — free to use, modify, redistribute, or integrate into GPL-3.0 or any other project with no restrictions. *(Third-party dependencies fetched separately at build time — `mbedTLS`, `OpenH264`, `nanopb`, and `micro_aap` — remain under their own respective licenses.)*
+
 Personal research and interoperability project. Not affiliated with or endorsed by BMW AG, Google LLC, or NVIDIA Corporation. Do not commit or redistribute any proprietary firmware, keys, certificates, or assets.
