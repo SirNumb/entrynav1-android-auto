@@ -58,3 +58,7 @@ __pycache__/
 *.png
 *.jpg
 *.bmp
+
+# Settings and state of the start script
+aa/en1_aa.conf
+aa/en1_aa.boots

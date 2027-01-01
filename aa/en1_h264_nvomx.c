@@ -140,7 +140,7 @@ typedef struct OMX_COMPONENTTYPE {
     (st).nVersion.s.nVersionMinor = 1; \
 } while (0)
 
-#define MAX_OMX_BUFS 8
+#define MAX_OMX_BUFS 32 /* the component only starts when it got as many as it asks for */
 
 typedef struct en1_h264_dec {
     void *dl;
@@ -164,7 +164,10 @@ typedef struct en1_h264_dec {
 
     OMX_BUFFERHEADERTYPE *out_bufs[MAX_OMX_BUFS];
     int out_cnt;
+    int out_held;                    /* output buffers the component has right now */
+    int out_closing;                 /* port is being closed: take buffers back, hand none out */
     OMX_BUFFERHEADERTYPE *ready_out;
+    int told_big, told_short;
 
     int width, height, stride, slice_h;
     uint8_t *frame_buf;
@@ -203,37 +206,76 @@ static OMX_ERRORTYPE cb_ebd(OMX_HANDLETYPE c, OMX_PTR app, OMX_BUFFERHEADERTYPE 
     return OMX_ErrorNone;
 }
 
+/* Gives an output buffer to the component. Not under the lock: it may call back at once. */
+static void give_out_buf(en1_h264_dec_t *h, OMX_BUFFERHEADERTYPE *buf) {
+    pthread_mutex_lock(&h->lk);
+    int closing = h->out_closing;
+    if (!closing) h->out_held++;
+    pthread_mutex_unlock(&h->lk);
+    if (closing) return;
+    buf->nFilledLen = 0;
+    if (h->comp->FillThisBuffer(h->comp, buf) != OMX_ErrorNone) {
+        pthread_mutex_lock(&h->lk);
+        h->out_held--;
+        pthread_mutex_unlock(&h->lk);
+    }
+}
+
 static OMX_ERRORTYPE cb_fbd(OMX_HANDLETYPE c, OMX_PTR app, OMX_BUFFERHEADERTYPE *buf) {
     (void)c;
     en1_h264_dec_t *h = (en1_h264_dec_t *)app;
+    OMX_BUFFERHEADERTYPE *old = NULL;
     pthread_mutex_lock(&h->lk);
-    if (h->ready_out) {
-        /* Re-queue unconsumed older frame */
-        OMX_BUFFERHEADERTYPE *old = h->ready_out;
-        h->ready_out = buf;
-        pthread_mutex_unlock(&h->lk);
-        old->nFilledLen = 0;
-        h->comp->FillThisBuffer(h->comp, old);
-        pthread_mutex_lock(&h->lk);
-    } else {
+    h->out_held--;
+    if (!h->out_closing) {
+        old = h->ready_out; /* Re-queue unconsumed older frame */
         h->ready_out = buf;
     }
     pthread_cond_broadcast(&h->cv);
     pthread_mutex_unlock(&h->lk);
+    if (old) give_out_buf(h, old);
     return OMX_ErrorNone;
 }
 
-static int wait_cmd_locked(en1_h264_dec_t *h, int timeout_ms) {
+/* All waits use the monotonic clock: setting the time of day must not change them. */
+static struct timespec deadline(int ms) {
     struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    ts.tv_sec += timeout_ms / 1000;
-    ts.tv_nsec += (timeout_ms % 1000) * 1000000L;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    ts.tv_sec += ms / 1000;
+    ts.tv_nsec += (ms % 1000) * 1000000L;
     if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
-    while (!h->cmd_done) {
-        if (pthread_cond_timedwait(&h->cv, &h->lk, &ts) == ETIMEDOUT) return 0;
-    }
+    return ts;
+}
+
+/* Sends a command. wait_cmd() then waits for exactly this one to be reported. */
+static void send_cmd(en1_h264_dec_t *h, OMX_U32 cmd, OMX_U32 val) {
+    pthread_mutex_lock(&h->lk);
     h->cmd_done = 0;
-    return 1;
+    pthread_mutex_unlock(&h->lk);
+    h->comp->SendCommand(h->comp, cmd, val, NULL);
+}
+
+static int wait_cmd(en1_h264_dec_t *h, OMX_U32 cmd, OMX_U32 val, int timeout_ms) {
+    struct timespec ts = deadline(timeout_ms);
+    int ok = 1;
+    pthread_mutex_lock(&h->lk);
+    while (ok && !(h->cmd_done && h->cmd_type == cmd && h->cmd_val == val))
+        if (pthread_cond_timedwait(&h->cv, &h->lk, &ts) == ETIMEDOUT) ok = 0;
+    h->cmd_done = 0;
+    pthread_mutex_unlock(&h->lk);
+    return ok;
+}
+
+/* Fills list with up to cnt buffers of size, without gaps. Returns how many it got. */
+static int alloc_bufs(en1_h264_dec_t *h, OMX_BUFFERHEADERTYPE **list, int port, OMX_U32 cnt, OMX_U32 size) {
+    int got = 0;
+    if (cnt < 2) cnt = 2;
+    if (cnt > MAX_OMX_BUFS) cnt = MAX_OMX_BUFS;
+    for (OMX_U32 i = 0; i < cnt; i++) {
+        OMX_BUFFERHEADERTYPE *b = NULL;
+        if (h->comp->AllocateBuffer(h->comp, &b, (OMX_U32)port, NULL, size) == OMX_ErrorNone && b) list[got++] = b;
+    }
+    return got;
 }
 
 static void query_out_port(en1_h264_dec_t *h) {
@@ -250,20 +292,23 @@ static void query_out_port(en1_h264_dec_t *h) {
 
 static void reconfigure_out_port(en1_h264_dec_t *h) {
     pthread_mutex_lock(&h->lk);
-    h->cmd_done = 0;
+    h->out_closing = 1;
     h->ready_out = NULL;
     pthread_mutex_unlock(&h->lk);
 
-    h->comp->SendCommand(h->comp, OMX_CommandPortDisable, 1, NULL);
+    send_cmd(h, OMX_CommandPortDisable, 1);
+    /* The component gives its buffers back first. Only then they may be freed. */
+    struct timespec ts = deadline(500);
+    pthread_mutex_lock(&h->lk);
+    while (h->out_held > 0)
+        if (pthread_cond_timedwait(&h->cv, &h->lk, &ts) == ETIMEDOUT) break;
+    pthread_mutex_unlock(&h->lk);
     for (int i = 0; i < h->out_cnt; i++) {
-        if (h->out_bufs[i]) { h->comp->FreeBuffer(h->comp, 1, h->out_bufs[i]); h->out_bufs[i] = NULL; }
+        h->comp->FreeBuffer(h->comp, 1, h->out_bufs[i]);
+        h->out_bufs[i] = NULL;
     }
     h->out_cnt = 0;
-
-    pthread_mutex_lock(&h->lk);
-    wait_cmd_locked(h, 1500);
-    h->cmd_done = 0;
-    pthread_mutex_unlock(&h->lk);
+    if (!wait_cmd(h, OMX_CommandPortDisable, 1, 1500)) fprintf(stderr, "[AA-NVOMX] output port does not close\n");
 
     OMX_PARAM_PORTDEFINITIONTYPE pd;
     OMX_INIT_STRUCT(pd);
@@ -273,24 +318,15 @@ static void reconfigure_out_port(en1_h264_dec_t *h) {
     h->comp->SetParameter(h->comp, OMX_IndexParamPortDefinition, &pd);
     query_out_port(h);
 
-    int cnt = (int)pd.nBufferCountActual;
-    if (cnt < 2) cnt = 2;
-    if (cnt > MAX_OMX_BUFS) cnt = MAX_OMX_BUFS;
+    send_cmd(h, OMX_CommandPortEnable, 1);
+    h->out_cnt = alloc_bufs(h, h->out_bufs, 1, pd.nBufferCountActual, pd.nBufferSize);
+    if (!wait_cmd(h, OMX_CommandPortEnable, 1, 1500)) fprintf(stderr, "[AA-NVOMX] output port does not open\n");
 
-    h->comp->SendCommand(h->comp, OMX_CommandPortEnable, 1, NULL);
-    for (int i = 0; i < cnt; i++) {
-        if (h->comp->AllocateBuffer(h->comp, &h->out_bufs[i], 1, NULL, pd.nBufferSize) == OMX_ErrorNone) {
-            h->out_cnt++;
-        }
-    }
     pthread_mutex_lock(&h->lk);
-    wait_cmd_locked(h, 1500);
+    h->out_closing = 0;
+    h->out_held = 0;
     pthread_mutex_unlock(&h->lk);
-
-    for (int i = 0; i < h->out_cnt; i++) {
-        h->out_bufs[i]->nFilledLen = 0;
-        h->comp->FillThisBuffer(h->comp, h->out_bufs[i]);
-    }
+    for (int i = 0; i < h->out_cnt; i++) give_out_buf(h, h->out_bufs[i]);
     printf("[AA-NVOMX] output port reconfigured: %dx%d (stride=%d slice_h=%d bufs=%d)\n",
            h->width, h->height, h->stride, h->slice_h, h->out_cnt);
     fflush(stdout);
@@ -305,6 +341,7 @@ en1_h264_dec_t *en1_h264_create(void) {
         return NULL;
     }
     en1_h264_dec_t *h = (en1_h264_dec_t *)calloc(1, sizeof(*h));
+    if (!h) { dlclose(dl); return NULL; }
     h->dl = dl;
     h->p_init        = dlsym(dl, "OMX_Init");
     h->p_deinit      = dlsym(dl, "OMX_Deinit");
@@ -315,7 +352,11 @@ en1_h264_dec_t *en1_h264_create(void) {
         dlclose(dl); free(h); return NULL;
     }
     pthread_mutex_init(&h->lk, NULL);
-    pthread_cond_init(&h->cv, NULL);
+    pthread_condattr_t ca;
+    pthread_condattr_init(&ca);
+    pthread_condattr_setclock(&ca, CLOCK_MONOTONIC);
+    pthread_cond_init(&h->cv, &ca);
+    pthread_condattr_destroy(&ca);
 
     if (h->p_init() != OMX_ErrorNone) {
         fprintf(stderr, "[AA-NVOMX] OMX_Init failed (requires real Tegra 2 /dev/nvhost-ctrl)\n");
@@ -359,48 +400,25 @@ en1_h264_dec_t *en1_h264_create(void) {
     query_out_port(h);
 
     /* Loaded -> Idle (allocate buffers on port 0 & port 1) */
-    h->cmd_done = 0;
-    h->comp->SendCommand(h->comp, OMX_CommandStateSet, OMX_StateIdle, NULL);
-    int icnt = (int)ipd.nBufferCountActual;
-    if (icnt < 2) icnt = 2;
-    if (icnt > MAX_OMX_BUFS) icnt = MAX_OMX_BUFS;
-    for (int i = 0; i < icnt; i++) {
-        if (h->comp->AllocateBuffer(h->comp, &h->in_bufs[i], 0, NULL, ipd.nBufferSize) == OMX_ErrorNone) {
-            h->in_free[i] = 1;
-            h->in_cnt++;
-        }
-    }
-    int ocnt = (int)opd.nBufferCountActual;
-    if (ocnt < 2) ocnt = 2;
-    if (ocnt > MAX_OMX_BUFS) ocnt = MAX_OMX_BUFS;
-    for (int i = 0; i < ocnt; i++) {
-        if (h->comp->AllocateBuffer(h->comp, &h->out_bufs[i], 1, NULL, opd.nBufferSize) == OMX_ErrorNone) {
-            h->out_cnt++;
-        }
-    }
-    pthread_mutex_lock(&h->lk);
-    int ok_idle = wait_cmd_locked(h, 2000);
-    pthread_mutex_unlock(&h->lk);
-    if (!ok_idle) goto fail;
+    send_cmd(h, OMX_CommandStateSet, OMX_StateIdle);
+    h->in_cnt = alloc_bufs(h, h->in_bufs, 0, ipd.nBufferCountActual, ipd.nBufferSize);
+    for (int i = 0; i < h->in_cnt; i++) h->in_free[i] = 1;
+    h->out_cnt = alloc_bufs(h, h->out_bufs, 1, opd.nBufferCountActual, opd.nBufferSize);
+    if (h->in_cnt == 0 || h->out_cnt == 0) goto fail;
+    if (!wait_cmd(h, OMX_CommandStateSet, OMX_StateIdle, 2000)) goto fail;
 
     /* Idle -> Executing */
-    h->cmd_done = 0;
-    h->comp->SendCommand(h->comp, OMX_CommandStateSet, OMX_StateExecuting, NULL);
-    pthread_mutex_lock(&h->lk);
-    int ok_exec = wait_cmd_locked(h, 2000);
-    pthread_mutex_unlock(&h->lk);
-    if (!ok_exec) goto fail;
+    send_cmd(h, OMX_CommandStateSet, OMX_StateExecuting);
+    if (!wait_cmd(h, OMX_CommandStateSet, OMX_StateExecuting, 2000)) goto fail;
 
-    for (int i = 0; i < h->out_cnt; i++) {
-        h->out_bufs[i]->nFilledLen = 0;
-        h->comp->FillThisBuffer(h->comp, h->out_bufs[i]);
-    }
+    for (int i = 0; i < h->out_cnt; i++) give_out_buf(h, h->out_bufs[i]);
     printf("[AA-NVOMX] Tegra 2 VDE OMX.Nvidia.h264.decode ready (in=%d out=%d %dx%d)\n",
            h->in_cnt, h->out_cnt, h->width, h->height);
     fflush(stdout);
     return h;
 
 fail:
+    fprintf(stderr, "[AA-NVOMX] decoder does not start (in=%d out=%d)\n", h->in_cnt, h->out_cnt);
     en1_h264_destroy(h);
     return NULL;
 }
@@ -408,15 +426,15 @@ fail:
 void en1_h264_destroy(en1_h264_dec_t *h) {
     if (!h) return;
     if (h->comp) {
-        h->cmd_done = 0;
-        h->comp->SendCommand(h->comp, OMX_CommandStateSet, OMX_StateIdle, NULL);
-        pthread_mutex_lock(&h->lk); wait_cmd_locked(h, 1000); pthread_mutex_unlock(&h->lk);
-
-        h->cmd_done = 0;
-        h->comp->SendCommand(h->comp, OMX_CommandStateSet, OMX_StateLoaded, NULL);
-        for (int i = 0; i < h->in_cnt; i++) { if (h->in_bufs[i]) h->comp->FreeBuffer(h->comp, 0, h->in_bufs[i]); }
-        for (int i = 0; i < h->out_cnt; i++) { if (h->out_bufs[i]) h->comp->FreeBuffer(h->comp, 1, h->out_bufs[i]); }
-        pthread_mutex_lock(&h->lk); wait_cmd_locked(h, 1000); pthread_mutex_unlock(&h->lk);
+        pthread_mutex_lock(&h->lk);
+        h->out_closing = 1;
+        pthread_mutex_unlock(&h->lk);
+        send_cmd(h, OMX_CommandStateSet, OMX_StateIdle);
+        wait_cmd(h, OMX_CommandStateSet, OMX_StateIdle, 1000);
+        send_cmd(h, OMX_CommandStateSet, OMX_StateLoaded);
+        for (int i = 0; i < h->in_cnt; i++) h->comp->FreeBuffer(h->comp, 0, h->in_bufs[i]);
+        for (int i = 0; i < h->out_cnt; i++) h->comp->FreeBuffer(h->comp, 1, h->out_bufs[i]);
+        wait_cmd(h, OMX_CommandStateSet, OMX_StateLoaded, 1000);
 
         h->p_free_handle(h->comp);
     }
@@ -442,10 +460,7 @@ int en1_h264_decode(en1_h264_dec_t *h, const uint8_t *nal, size_t len,
     }
     /* Acquire a free input buffer (wait up to 40ms) */
     int idx = -1;
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    ts.tv_nsec += 40000000L;
-    if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+    struct timespec ts = deadline(40);
     while (idx < 0) {
         for (int i = 0; i < h->in_cnt; i++) {
             if (h->in_free[i]) { idx = i; h->in_free[i] = 0; break; }
@@ -457,10 +472,16 @@ int en1_h264_decode(en1_h264_dec_t *h, const uint8_t *nal, size_t len,
     if (idx < 0) return 0;
 
     OMX_BUFFERHEADERTYPE *ib = h->in_bufs[idx];
-    size_t copy_len = (len <= ib->nAllocLen) ? len : ib->nAllocLen;
-    memcpy(ib->pBuffer, nal, copy_len);
+    if (len > ib->nAllocLen) {
+        /* Half a picture only damages the ones after it. */
+        if (!h->told_big) fprintf(stderr, "[AA-NVOMX] packet of %lu bytes does not fit (%u)\n", (unsigned long)len, ib->nAllocLen);
+        h->told_big = 1;
+        pthread_mutex_lock(&h->lk); h->in_free[idx] = 1; pthread_mutex_unlock(&h->lk);
+        return 0;
+    }
+    memcpy(ib->pBuffer, nal, len);
     ib->nOffset = 0;
-    ib->nFilledLen = (OMX_U32)copy_len;
+    ib->nFilledLen = (OMX_U32)len;
     ib->nFlags = OMX_BUFFERFLAG_ENDOFFRAME;
     if (h->comp->EmptyThisBuffer(h->comp, ib) != OMX_ErrorNone) {
         pthread_mutex_lock(&h->lk); h->in_free[idx] = 1; pthread_mutex_unlock(&h->lk);
@@ -469,9 +490,7 @@ int en1_h264_decode(en1_h264_dec_t *h, const uint8_t *nal, size_t len,
 
     /* Wait briefly for a decoded YUV420p output buffer */
     pthread_mutex_lock(&h->lk);
-    clock_gettime(CLOCK_REALTIME, &ts);
-    ts.tv_nsec += 30000000L;
-    if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+    ts = deadline(30);
     while (!h->ready_out && !h->port_changed) {
         if (pthread_cond_timedwait(&h->cv, &h->lk, &ts) == ETIMEDOUT) break;
     }
@@ -485,7 +504,7 @@ int en1_h264_decode(en1_h264_dec_t *h, const uint8_t *nal, size_t len,
     h->ready_out = NULL;
     pthread_mutex_unlock(&h->lk);
     if (!ob || ob->nFilledLen == 0) {
-        if (ob) { ob->nFilledLen = 0; h->comp->FillThisBuffer(h->comp, ob); }
+        if (ob) give_out_buf(h, ob);
         return 0;
     }
 
@@ -496,21 +515,28 @@ int en1_h264_decode(en1_h264_dec_t *h, const uint8_t *nal, size_t len,
     int suv = sy / 2;
     size_t y_sz = (size_t)sy * (size_t)sh;
     size_t uv_sz = (size_t)suv * (size_t)(sh / 2);
+    if (ob->nFilledLen < y_sz + uv_sz * 2 && sh != ht) {
+        /* Some decoders report a slice height with padding, but leave the padding out of the data. */
+        sh = ht;
+        y_sz = (size_t)sy * (size_t)sh;
+        uv_sz = (size_t)suv * (size_t)(sh / 2);
+    }
     size_t need = y_sz + uv_sz * 2;
-    if (ob->nFilledLen < need) {
-        ob->nFilledLen = 0;
-        h->comp->FillThisBuffer(h->comp, ob);
+    if (ob->nFilledLen < need || (size_t)ob->nOffset + need > ob->nAllocLen) {
+        if (!h->told_short) fprintf(stderr, "[AA-NVOMX] picture of %u bytes, %lu needed for %dx%d (stride=%d slice_h=%d)\n",
+                                    ob->nFilledLen, (unsigned long)need, w, ht, h->stride, h->slice_h);
+        h->told_short = 1;
+        give_out_buf(h, ob);
         return 0;
     }
     if (h->frame_cap < need) {
         uint8_t *nb = (uint8_t *)realloc(h->frame_buf, need);
-        if (!nb) { ob->nFilledLen = 0; h->comp->FillThisBuffer(h->comp, ob); return 0; }
+        if (!nb) { give_out_buf(h, ob); return 0; }
         h->frame_buf = nb;
         h->frame_cap = need;
     }
     memcpy(h->frame_buf, ob->pBuffer + ob->nOffset, need);
-    ob->nFilledLen = 0;
-    h->comp->FillThisBuffer(h->comp, ob);
+    give_out_buf(h, ob);
 
     *out_y = h->frame_buf;
     *out_u = h->frame_buf + y_sz;

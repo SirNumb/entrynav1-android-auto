@@ -1,7 +1,7 @@
 import glob, os, socket, subprocess, sys
 AA = r'd:\Projects\AI_Idrive\entrynav1\aa'
 ZIG = r'd:\Projects\AI_Idrive\entrynav1\tools\zig\zig.exe'
-TARGET = ['-target', 'arm-linux-gnueabihf.2.15', '-mcpu=cortex_a9', '-mfpu=vfpv3-d16']
+TARGET = ['-target', 'arm-linux-gnueabihf.2.15', '-mcpu=cortex_a9-neon-d32']
 subprocess.run([ZIG, 'cc'] + TARGET + ['-O2', '-c', os.path.join(AA, 'en1_h264_stub.c'), '-o', os.path.join(AA, 'obj', 'core', 'en1_h264_stub.o')], check=True)
 objs = []
 for sub in ('mbedtls', 'nanopb', 'proto', 'core'):
