@@ -105,6 +105,7 @@ def main():
         os.path.join(AA_DIR, 'en1_aa_ctl.c'),
         os.path.join(AA_DIR, 'en1_aa_input.c'),
         os.path.join(AA_DIR, 'en1_aa_state.c'),
+        os.path.join(AA_DIR, 'en1_crash.c'),
         os.path.join(AA_DIR, 'en1_aa_main.c'),
         os.path.join(AA_DIR, 'cxx_shims.c'),
     ):

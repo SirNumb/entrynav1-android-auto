@@ -11,6 +11,7 @@ HDRS := $(wildcard $(HERE)/include/*.h $(HERE)/*.h $(AA)/*.h)
 PY   := python3 -B
 
 SRC_state := $(HERE)/test_state.c $(AA)/en1_aa_state.c $(AA)/en1_aa_input.c $(AA)/en1_aa_ctl.c
+SRC_crash := $(HERE)/test_crash.c $(AA)/en1_crash.c
 SRC_usb := $(HERE)/test_usb.c
 DEP_usb := $(AA)/en1_usb_aoa.c
 SRC_audio := $(HERE)/test_audio.c $(AA)/aap_audio_en1.c $(AA)/aap_mic_en1.c
@@ -24,13 +25,13 @@ DEP_nvomx := $(OUT)/lib/libnvomx.so
 SRC_video := $(HERE)/test_video.c $(AA)/aap_video_gl.c
 DEP_video := $(OUT)/lib/libilmClient.so
 # The next ones are programs, a Python script plays the other side.
-SRC_main := $(HERE)/fake_session.c $(AA)/en1_aa_main.c $(AA)/en1_aa_state.c $(AA)/en1_aa_input.c $(AA)/en1_aa_ctl.c
+SRC_main := $(HERE)/fake_session.c $(AA)/en1_aa_main.c $(AA)/en1_aa_state.c $(AA)/en1_aa_input.c $(AA)/en1_aa_ctl.c $(AA)/en1_crash.c
 CMD_main := $(PY) $(HERE)/test_main.py
 DEP_main := $(HERE)/test_main.py $(HERE)/common.py
-SRC_menu := $(AA)/en1_aa_menu.c
+SRC_menu := $(AA)/en1_aa_menu.c $(AA)/en1_crash.c
 CMD_menu := $(PY) $(HERE)/test_menu.py
 DEP_menu := $(HERE)/test_menu.py
-TESTS := state usb audio audioqemu nvomx video main
+TESTS := state crash usb audio audioqemu nvomx video main
 
 # TLS needs the mbedTLS sources, in aa/ as for the real build or in MBEDTLS=<folder>.
 MBEDTLS ?= $(patsubst %/library,%,$(wildcard $(AA)/mbedtls/library))
@@ -48,7 +49,7 @@ OH264 := $(AA)/openh264/codec
 ifneq ($(and $(wildcard $(MICRO)/src),$(wildcard $(AA)/nanopb/pb.h),$(wildcard $(OH264)/decoder)),)
 INC_aap := -I$(AA) -I$(MICRO)/include -I$(MICRO)/proto_gen -I$(AA)/nanopb
 SRC_aap := $(MICRO)/src/aap_session.c $(MICRO)/src/aap_wire.c $(addprefix $(AA)/,aap_cryptor_mbedtls.c aap_audio_en1.c \
-	aap_mic_en1.c aap_stubs.c aap_video_gl.c en1_usb_aoa.c en1_aa_main.c en1_aa_state.c en1_aa_input.c en1_aa_ctl.c) \
+	aap_mic_en1.c aap_stubs.c aap_video_gl.c en1_usb_aoa.c en1_aa_main.c en1_aa_state.c en1_aa_input.c en1_aa_ctl.c en1_crash.c) \
 	$(OUT)/third.a $(OUT)/mbedtls.a
 FLAGS_aap := $(MBEDDEF) -I$(MBEDTLS)/include
 LIBS_aap := -lstdc++

@@ -10,7 +10,7 @@ A lightweight, native **Android Auto** client (`en1_aa`) and **QEMU/IDEmu** brin
 
 ## Highlights
 
-- **Pure C native Android Auto client (`en1_aa` `665 KB` SW / `en1_aa_hw` `335 KB` Tegra 2 HW):**
+- **Pure C native Android Auto client (`en1_aa` `667 KB` SW / `en1_aa_hw` `338 KB` Tegra 2 HW):**
   - Full encrypted **TLS 1.2** handshake (`mbedTLS 3.6.3` with minimal [`en1_mbedtls_config.h`](aa/en1_mbedtls_config.h), `TLS-ECDHE-RSA-WITH-AES-128-GCM-SHA256`, 32 KB BIO buffers) + `nanopb` + `micro_aap` — zero Qt, zero Boost, zero OpenSSL, compiled with ThinLTO (`-flto=thin`) and `--gc-sections`.
   - **Three transports (`--usb`, `--tcp`, `--dev`):** pure Linux `usbfs` **USB AOA 2.0** (`en1_usb_aoa.c`, zero `libusb` — switches an Android phone to accessory mode, leaves sticks, headsets, hubs and iPhones alone, ends cleanly on unplug and, with `--reconnect`, waits for the next phone), direct **TCP/IP** (`--tcp <ip>:5277` with `TCP_NODELAY`), and QEMU **virtio-serial** (`--dev /dev/vport0p6`).
   - **Async video pipeline:** dedicated worker thread owns `EGLContext` + decoder (`en1_h264_nvomx.c` Tegra 2 `libnvomx.so` `OMX.Nvidia.h264.decode` in `en1_aa_hw`, or OpenH264 in `en1_aa`), decoupled via a 16-slot NAL ring queue. When the decoder does not keep up, the session waits at most 0.3 s, leaves pictures out and asks the phone for a key frame, so sound and iDrive input go on.
@@ -20,7 +20,8 @@ A lightweight, native **Android Auto** client (`en1_aa`) and **QEMU/IDEmu** brin
   - **Zero-CPU background keep-alive:** pressing **`MENU`** hides surface `0xAA01` and sends `VIDEO_FOCUS_NATIVE` (phone stops video encoding/streaming completely while navigation & audio stay live); `SIGUSR1` restores `VIDEO_FOCUS_PROJECTED`, and the picture returns with the next key frame. `--menu home` makes `MENU` open the Android Auto home screen, and only a double press leaves to iDrive.
   - **The car comes first:** another program can take the screen with `car on` on the control socket, for a reversing camera or parking view. The surface is hidden at once, without waiting for decoder or phone, and neither the phone, `SIGUSR1` nor `show` brings it back before `car off`. `en1_aa` does not notice a camera on its own, see [Known Limitations](#known-limitations-dev-bench-vs-real-car).
   - **Control socket** (`--ctl <path>`): small text commands for other programs, see [below](#control-socket).
-- **Menu watcher (`en1_aa_menu`, `38 KB`):** connects to BMW's `dlt-daemon` (`127.0.0.1:3490`) to trigger `en1_aa` (or send `SIGUSR1` if already live) from real `HmiMain3D` activity transitions. Everything after `--` goes to `en1_aa`: `en1_aa_menu -- --usb --reconnect`.
+  - **A crash leaves a trace:** a fatal signal (`SIGSEGV`, `SIGILL`, `SIGBUS`, `SIGFPE`, `SIGABRT`) prints one line — the signal, the faulting address, the last stage and the session state — before the program ends, then the signal takes its normal course. On a first run on the unit a silent death becomes a line that says where.
+- **Menu watcher (`en1_aa_menu`, `40 KB`):** connects to BMW's `dlt-daemon` (`127.0.0.1:3490`) to trigger `en1_aa` (or send `SIGUSR1` if already live) from real `HmiMain3D` activity transitions. Everything after `--` goes to `en1_aa`: `en1_aa_menu -- --usb --reconnect`.
 - **Start script (`en1_aa.sh`):** starts, stops and watches `en1_aa`, with limits so that a fault never becomes a restart loop, see [below](#start-with-the-car).
 - **RTX-accelerated QEMU bring-up (`IDEmu`):**
   - `liben1gl.so` forwards guest EGL/GLESv2 calls over `virtio-serial` (`en1.gl`, `en1.gl2`) to host `glhost7.exe` (RTX 4060 offscreen rendering into shared memory).
@@ -45,8 +46,8 @@ flowchart LR
     subgraph Guest["QEMU virt (EntryNav1 ARMv7 Userspace)"]
         HMI["BMW HmiMain3D<br/>(surface 0x0001)"]
         DLT["dlt-daemon<br/>(:3490)"]
-        MENU["en1_aa_menu<br/>(38 KB)"]
-        AA["en1_aa<br/>(665 KB SW / 335 KB HW,<br/>surface 0xAA01)"]
+        MENU["en1_aa_menu<br/>(40 KB)"]
+        AA["en1_aa<br/>(667 KB SW / 338 KB HW,<br/>surface 0xAA01)"]
         EGL["liben1gl.so +<br/>libilmClient.so"]
         VMOST["vmostd +<br/>liben1most.so"]
     end
@@ -71,10 +72,10 @@ The sizes of the Android Auto programs are from a build with Zig 0.14.1. All oth
 ### Disk size
 | Component | Size |
 |---|---|
-| `en1_aa` (SW OpenH264 + ALSA + USB AOA 2.0 + trimmed mbedTLS 3.6.3 + async GLES2 + PCM mixer, ThinLTO) | **`665 KB`** (`680,464 B`) |
-| `en1_aa_hw` (Tegra 2 `libnvomx.so` HW decode + ALSA + USB AOA 2.0 + trimmed mbedTLS + async GLES2 + PCM mixer, ThinLTO) | **`335 KB`** (`343,264 B`) |
-| `en1_aa_menu` (DLT menu watcher) | **`38 KB`** (`38,684 B`) |
-| **Total Android Auto added** | **`0.38 MB` (HW) / `0.72 MB` (SW)** |
+| `en1_aa` (SW OpenH264 + ALSA + USB AOA 2.0 + trimmed mbedTLS 3.6.3 + async GLES2 + PCM mixer, ThinLTO) | **`667 KB`** (`682,832 B`) |
+| `en1_aa_hw` (Tegra 2 `libnvomx.so` HW decode + ALSA + USB AOA 2.0 + trimmed mbedTLS + async GLES2 + PCM mixer, ThinLTO) | **`338 KB`** (`345,648 B`) |
+| `en1_aa_menu` (DLT menu watcher) | **`40 KB`** (`41,344 B`) |
+| **Total Android Auto added** | **`0.39 MB` (HW) / `0.72 MB` (SW)** |
 | BMW `HmiMain3D` binary | `19.0 MB` (`18.1 MiB`) |
 | BMW `nav/` binaries + style assets *(excluding map databases)* | **`165.9 MB`** |
 
@@ -127,7 +128,7 @@ The sizes of the Android Auto programs are from a build with Zig 0.14.1. All oth
 ### Compile `en1_aa`, `en1_aa_hw`, and `en1_aa_menu`
 ```powershell
 python -X utf8 aa/build_aa.py
-zig cc -target arm-linux-gnueabihf.2.15 -mcpu=cortex_a9-neon-d32 -Os -Wall -s aa/en1_aa_menu.c -o aa/en1_aa_menu -lrt
+zig cc -target arm-linux-gnueabihf.2.15 -mcpu=cortex_a9-neon-d32 -Os -Wall -s aa/en1_aa_menu.c aa/en1_crash.c -o aa/en1_aa_menu -lrt
 ```
 Zig is taken from the `ZIG` environment variable, `tools/zig/` in this repository, or the `PATH`.
 
