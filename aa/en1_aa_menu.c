@@ -28,6 +28,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "en1_crash.h"
+
 #ifndef EN1_DLT_PORT
 #define EN1_DLT_PORT 3490
 #endif
@@ -224,6 +226,9 @@ int main(int argc, char **argv) {
     signal(SIGTERM, on_sig);
     signal(SIGPIPE, SIG_IGN);
     setvbuf(stdout, NULL, _IONBF, 0);
+    setvbuf(stderr, NULL, _IONBF, 0);
+    en1_crash_install("en1_aa_menu");
+    en1_crash_mark("startup");
 
     char aa_dev[300] = "/dev/vport0p6";
     find_aa_dev(aa_dev, sizeof(aa_dev));
@@ -249,6 +254,7 @@ int main(int argc, char **argv) {
             continue;
         }
         printf("[en1_menu] connected to dlt-daemon :3490 (flushing history)\n");
+        en1_crash_mark("watching");
         int64_t conn_t = now_ms();
         mpos_main = 0; mpos_svc = 0;
         unsigned char buf[4096];

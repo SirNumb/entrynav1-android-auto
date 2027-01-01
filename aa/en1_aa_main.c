@@ -30,6 +30,7 @@
 #include "en1_aa_ctl.h"
 #include "en1_aa_input.h"
 #include "en1_aa_state.h"
+#include "en1_crash.h"
 #include "en1_usb_aoa.h"
 
 extern unsigned long aap_video_get_nal_count(void);
@@ -190,6 +191,8 @@ static end_t run_session(int fd, int adopted, wishes_t *w, int64_t stop_at, int6
     int64_t t0 = en1_now_ms(), running_since = 0;
     int last_state = -1;
 
+    en1_crash_mark("session");
+
     *ran_ms = 0;
     aap_session_t *s = aap_session_create(fd);
     if (!s) {
@@ -229,6 +232,7 @@ static end_t run_session(int fd, int adopted, wishes_t *w, int64_t stop_at, int6
                    st, aap_session_get_status_message(s),
                    aap_video_get_nal_count(), aap_video_get_nal_bytes());
             last_state = st;
+            en1_crash_state(st);
             en1_ctl_set_state(st);
         }
         /* micro_aap only notes the end (goodbye, silence, no decoder). Nobody else ends the loop. */
@@ -338,6 +342,7 @@ int main(int argc, char **argv) {
 
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
+    en1_crash_install("en1_aa");
     if (en1_state_init() != 0) { perror("[en1_aa] pipe"); return 1; }
     signal(SIGINT, on_sig);
     signal(SIGTERM, on_sig);
@@ -354,7 +359,9 @@ int main(int argc, char **argv) {
     int64_t gone_since = 0;
     int wait_ms = 2000;
     int rc = 1, told_waiting = 0, second_try = 0;
+    en1_crash_mark("startup");
     while (g_running) {
+        en1_crash_mark("connecting");
         int fd = use_usb ? en1_usb_aoa_open(&g_running) : (tcp_target ? open_tcp(tcp_target) : open_dev(dev_path));
         if (fd >= 0) {
             int adopted = use_usb && en1_usb_aoa_was_adopted();
@@ -379,6 +386,7 @@ int main(int argc, char **argv) {
             if (second_try && ++second_try > 5) break;
             if (!told_waiting) printf("[en1_aa] waiting for the phone\n");
             told_waiting = 1;
+            en1_crash_mark("waiting");
             /* Right after a failed session the phone is often away for a moment. That is no fresh start. */
             if (!gone_since) gone_since = en1_now_ms();
             if (en1_now_ms() - gone_since >= GONE_MS) wait_ms = 2000;
